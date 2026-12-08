@@ -396,7 +396,7 @@ void R_Register(void)
 	// 2 = on + driver FPS limiter (com_maxfps is offloaded to the driver).
 	// The backend needs a vid_restart to switch (CVAR_LATCH), so changes
 	// only take effect on the next restart.
-	r_vkAntiLag       = ri.Cvar_Get("r_vkAntiLag", "1", CVAR_ARCHIVE_ND);
+	r_vkAntiLag = ri.Cvar_Get("r_vkAntiLag", "1", CVAR_ARCHIVE_ND);
 	ri.Cvar_CheckRange(r_vkAntiLag, 0, 2, qtrue);
 	ri.Cvar_SetDescription(r_vkAntiLag,
 	                       "Low latency mode: 0 = off, 1 = on (engine-paced via Reflex sleep/input markers or Anti-Lag), "
@@ -408,7 +408,7 @@ void R_Register(void)
 	                       "1 = force VK_NV_low_latency2, 2 = force VK_AMD_anti_lag. Requires vid_restart.");
 	// input-to-present latency telemetry, measured continuously even with
 	// r_vkAntiLag 0 so OFF vs ON latency can be compared live
-	r_vkAntiLagStats     = ri.Cvar_Get("r_vkAntiLagStats", "0", 0);
+	r_vkAntiLagStats = ri.Cvar_Get("r_vkAntiLagStats", "0", 0);
 	ri.Cvar_CheckRange(r_vkAntiLagStats, 0, 3, qtrue);
 	ri.Cvar_SetDescription(r_vkAntiLagStats,
 	                       "Anti-lag telemetry (input-to-present latency, EMA): 0 = off, 1 = console print ~every 500 ms with backend/state, "

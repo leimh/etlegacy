@@ -4051,7 +4051,7 @@ static void CreateInternalShaders(void)
 	stages[0].alphaGen           = AGEN_VERTEX;
 	stages[0].stateBits          = GLS_DEFAULT | GLS_SRCBLEND_SRC_ALPHA |
 	                               GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
-	tr.whiteShader               = FinishShader();
+	tr.whiteShader = FinishShader();
 
 	// shadow shader is just a marker
 	Q_strncpyz(shader.name, "<stencil shadow>", sizeof(shader.name));
