@@ -7697,43 +7697,43 @@ static void VK_AntiLagUpdateTelemetry(void)
 		}
 		else
 		{
-			vk.telemetry.droppedFrames++; // no report yet, or markers missing on it
+			// no report yet, or markers missing on it (common with present-ID-only
+			// paths, compositor layers like low_latency_layer and Wayland surfaces:
+			// the driver may deliver reports only once presentations actually
+			// complete). Fall back to the engine clock spanning input-to-post-present
+			// so the 500 ms window keeps printing instead of stalling.
+			vk.telemetry.droppedFrames++;
 		}
 	}
-	else if (vk.amdAntiLagActiveState && vk.antiLagInputTimestampUs != 0)
+
+	if (!haveSample && vk.antiLagInputTimestampUs != 0 && nowUs - vk.antiLagInputTimestampUs <= VK_ANTILAG_SAMPLE_STALE_US)
 	{
+		// continuous input-to-present baseline: VK_AntiLagInput() stamps every frame
+		// while r_vkAntiLagStats > 0 (even with the backend off), so the engine clock
+		// spanning input-to-post-present keeps a live sample when the driver has no
+		// report for this frame and lets OFF vs ON latency be compared either way.
 		sampleMs   = (double)(nowUs - vk.antiLagInputTimestampUs) / 1000.0;
 		haveSample = qtrue;
 	}
-	else if (vk.antiLagInputTimestampUs != 0 && nowUs - vk.antiLagInputTimestampUs <= VK_ANTILAG_SAMPLE_STALE_US)
+
+	if (!haveSample)
 	{
-		// continuous baseline with the backend off (or no driver report): VK_AntiLagInput()
-		// stamps every frame while r_vkAntiLagStats > 0, so the engine clock spanning
-		// input-to-post-present lets OFF vs ON latency be compared live
-		sampleMs   = (double)(nowUs - vk.antiLagInputTimestampUs) / 1000.0;
-		haveSample = qtrue;
+		return; // nothing attributable this frame: keep the counters and window untouched
+	}
+
+	vk.telemetry.frameCount++;
+	if (vk.telemetry.emaMs <= 0.0)
+	{
+		vk.telemetry.emaMs = sampleMs; // first sample seeds the average
 	}
 	else
 	{
-		return; // nothing attributable this frame
+		vk.telemetry.emaMs += 0.1 * (sampleMs - vk.telemetry.emaMs); // EMA, alpha = 0.1
 	}
 
-	if (haveSample)
-	{
-		vk.telemetry.frameCount++;
-		if (vk.telemetry.emaMs <= 0.0)
-		{
-			vk.telemetry.emaMs = sampleMs; // first sample seeds the average
-		}
-		else
-		{
-			vk.telemetry.emaMs += 0.1 * (sampleMs - vk.telemetry.emaMs); // EMA, alpha = 0.1
-		}
-
-		// sliding window for the on-screen graph (r_vkAntiLagStats >= 2)
-		memmove(vk.telemetry.graph, vk.telemetry.graph + 1, (VK_ANTILAG_GRAPH_SAMPLES - 1) * sizeof(float));
-		vk.telemetry.graph[VK_ANTILAG_GRAPH_SAMPLES - 1] = (float)sampleMs;
-	}
+	// sliding window for the on-screen graph (r_vkAntiLagStats >= 2)
+	memmove(vk.telemetry.graph, vk.telemetry.graph + 1, (VK_ANTILAG_GRAPH_SAMPLES - 1) * sizeof(float));
+	vk.telemetry.graph[VK_ANTILAG_GRAPH_SAMPLES - 1] = (float)sampleMs;
 
 	if (nowUs - vk.telemetry.lastPrintUs >= VK_ANTILAG_STATS_INTERVAL_US)
 	{
