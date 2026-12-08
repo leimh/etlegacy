@@ -171,6 +171,11 @@ cvar_t *r_softParticles;
 cvar_t *r_vkAntiLag;
 cvar_t *r_vkAntiLagBackend;
 cvar_t *r_vkAntiLagStats;
+cvar_t *r_vkAntiLagStatsX;
+cvar_t *r_vkAntiLagStatsY;
+cvar_t *r_vkAntiLagStatsAlpha;
+cvar_t *r_vkAntiLagStatsScale;
+cvar_t *r_vkAntiLagStatsColor;
 
 /**
  * @brief R_Register
@@ -401,11 +406,31 @@ void R_Register(void)
 	ri.Cvar_SetDescription(r_vkAntiLagBackend,
 	                       "Anti-lag backend: 0 = auto (prefer NVIDIA Reflex, fall back to AMD Anti-Lag), "
 	                       "1 = force VK_NV_low_latency2, 2 = force VK_AMD_anti_lag. Requires vid_restart.");
-	// input-to-present latency print, ~once every 500 ms with an EMA average
-	r_vkAntiLagStats  = ri.Cvar_Get("r_vkAntiLagStats", "0", 0);
-	ri.Cvar_CheckRange(r_vkAntiLagStats, 0, 1, qtrue);
+	// input-to-present latency telemetry, measured continuously even with
+	// r_vkAntiLag 0 so OFF vs ON latency can be compared live
+	r_vkAntiLagStats     = ri.Cvar_Get("r_vkAntiLagStats", "0", 0);
+	ri.Cvar_CheckRange(r_vkAntiLagStats, 0, 3, qtrue);
 	ri.Cvar_SetDescription(r_vkAntiLagStats,
-	                       "Print input-to-present latency with an EMA average (~every 500 ms) while a low-latency backend is active.");
+	                       "Anti-lag telemetry (input-to-present latency, EMA): 0 = off, 1 = console print ~every 500 ms with backend/state, "
+	                       "2 = on-screen graph + ms value (MangoHud style), 3 = both. Measured continuously even with r_vkAntiLag 0.");
+	r_vkAntiLagStatsX     = ri.Cvar_Get("r_vkAntiLagStatsX", "8", 0);
+	r_vkAntiLagStatsY     = ri.Cvar_Get("r_vkAntiLagStatsY", "8", 0);
+	r_vkAntiLagStatsAlpha = ri.Cvar_Get("r_vkAntiLagStatsAlpha", "0.5", 0);
+	ri.Cvar_CheckRange(r_vkAntiLagStatsAlpha, 0.0f, 1.0f, qfalse);
+	ri.Cvar_SetDescription(r_vkAntiLagStatsX,
+	                       "X position in pixels of the r_vkAntiLagStats >= 2 on-screen telemetry overlay (top-left origin).");
+	ri.Cvar_SetDescription(r_vkAntiLagStatsY,
+	                       "Y position in pixels of the r_vkAntiLagStats >= 2 on-screen telemetry overlay (top-left origin).");
+	ri.Cvar_SetDescription(r_vkAntiLagStatsAlpha,
+	                       "Opacity 0.0..1.0 of the r_vkAntiLagStats overlay box and border; 0.0 hides both and leaves only the graph and the ms number floating.");
+	r_vkAntiLagStatsScale = ri.Cvar_Get("r_vkAntiLagStatsScale", "1.0", 0);
+	ri.Cvar_CheckRange(r_vkAntiLagStatsScale, 0.5f, 4.0f, qfalse);
+	r_vkAntiLagStatsColor = ri.Cvar_Get("r_vkAntiLagStatsColor", "0", 0);
+	ri.Cvar_CheckRange(r_vkAntiLagStatsColor, 0, 4, qtrue);
+	ri.Cvar_SetDescription(r_vkAntiLagStatsScale,
+	                       "Size multiplier 0.5..4.0 of the r_vkAntiLagStats >= 2 overlay (scaled by screen height / 1080 so it looks the same at any resolution).");
+	ri.Cvar_SetDescription(r_vkAntiLagStatsColor,
+	                       "Overlay graph/digit color: 0 = dynamic green/yellow/red by latency, 1 = green, 2 = cyan, 3 = yellow, 4 = white.");
 
 	// make sure all the commands added here are also
 	// removed in R_Shutdown

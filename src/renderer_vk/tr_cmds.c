@@ -523,6 +523,10 @@ void RE_EndFrame(int *frontEndMsec, int *backEndMsec)
 		return;
 	}
 
+	// r_vkAntiLagStats >= 2: queue the on-screen latency overlay into this frame's
+	// command batch ahead of the swap command, so it is presented with the frame
+	VK_DrawAntiLagStatsOverlay();
+
 	// Needs to use reserved space, so no R_GetCommandBuffer.
 	cmdList = &backEndData->commands;
 	etl_assert(cmdList != NULL);

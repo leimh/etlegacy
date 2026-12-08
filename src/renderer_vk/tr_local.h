@@ -1483,6 +1483,7 @@ typedef struct
 	image_t *identityLightImage;                ///< full of tr.identityLightByte
 
 	shader_t *defaultShader;
+	shader_t *whiteShader;                       ///< solid white, for renderer-internal 2D overlays (r_vkAntiLagStats)
 	shader_t *shadowShader;
 	shader_t *projectionShadowShader;
 	shader_t *dlightShader;

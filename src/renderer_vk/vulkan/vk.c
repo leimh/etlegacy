@@ -392,6 +392,11 @@ typedef struct
 }
  vkPresentPacing_t;
 
+// Sliding window of recent input-to-present samples (ms) for the on-screen
+// graph drawn by VK_DrawAntiLagStatsOverlay(); one entry per measured frame,
+// oldest first, shifted left on every new sample.
+#define VK_ANTILAG_GRAPH_SAMPLES 128
+
 // Latency telemetry (r_vkAntiLagStats): EMA of input-to-present latency, with a print throttle so a busy console doesn't flood the log.
 typedef struct
 {
@@ -400,6 +405,7 @@ typedef struct
 	double    emaMs;           // exponential moving average (alpha 0.1)
 	uint32_t  frameCount;      // frames since the last print
 	uint32_t  droppedFrames;   // frames without a driver report
+	float     graph[VK_ANTILAG_GRAPH_SAMPLES]; // recent samples in ms, oldest first (VK_DrawAntiLagStatsOverlay)
 } vkAntiLagTelemetry_t;
 
 typedef struct
@@ -1927,6 +1933,26 @@ static qboolean VK_CreateLogicalDevice(void)
 		}
 	}
 
+	// Informational log visible without developer 1: which low-latency extensions
+	// the device (or a layer such as NVIDIA's low_latency_layer) advertises; the
+	// feature/PFN checks below refine this into the final backend selection.
+	if (haveNV && haveAMD)
+	{
+		Ren_Print("Vulkan: low-latency extensions exposed: VK_NV_low_latency2 + VK_AMD_anti_lag\n");
+	}
+	else if (haveNV)
+	{
+		Ren_Print("Vulkan: low-latency extensions exposed: VK_NV_low_latency2\n");
+	}
+	else if (haveAMD)
+	{
+		Ren_Print("Vulkan: low-latency extensions exposed: VK_AMD_anti_lag\n");
+	}
+	else
+	{
+		Ren_Print("Vulkan: low-latency extensions exposed: none\n");
+	}
+
 	// Bindless textures (vk.bindless): Vulkan 1.2 descriptor indexing - a
 	// partially bound, update-after-bind array of combined image samplers
 	// indexed non-uniformly from the fragment shader
@@ -2250,13 +2276,22 @@ static qboolean VK_CreateLogicalDevice(void)
 		}
 	}
 
+	// Informational log visible without developer 1: the backend finally selected
+	// (auto, or forced by the latched r_vkAntiLagBackend) and its state.
 	if (vk.nvLowLatency2)
 	{
-		Ren_Developer("Vulkan: NVIDIA Reflex backend active (VK_NV_low_latency2 rev %u), timeline semaphore: %s\n", vk.nvLowLatency2SpecVersion, nvLatencySemaphoreAvailable ? "available" : "unavailable");
+		Ren_Print("Vulkan: anti-lag backend selected: NVIDIA Reflex (%s), VK_NV_low_latency2 rev %u, timeline semaphore: %s\n",
+		          (wantNV || wantAMD) ? "forced by r_vkAntiLagBackend" : "auto", vk.nvLowLatency2SpecVersion,
+		          nvLatencySemaphoreAvailable ? "available" : "unavailable");
+	}
+	else if (vk.amdAntiLagSupported)
+	{
+		Ren_Print("Vulkan: anti-lag backend selected: AMD Anti-Lag (%s)\n",
+		          (wantNV || wantAMD) ? "forced by r_vkAntiLagBackend" : "auto");
 	}
 	else
 	{
-		Ren_Developer("Vulkan: Anti-Lag backend: %s\n", vk.amdAntiLagSupported ? "AMD Anti-Lag" : "none");
+		Ren_Print("Vulkan: anti-lag backend selected: none\n");
 	}
 
 	return qtrue;
@@ -2639,6 +2674,7 @@ static VkResult VK_CreateSwapchainAndViews(int width, int height, VkSwapchainKHR
 	vk.telemetry.frameCount    = 0;
 	vk.telemetry.droppedFrames = 0;
 	vk.telemetry.lastPrintUs   = VK_AntiLagClockUs();
+	Com_Memset(vk.telemetry.graph, 0, sizeof(vk.telemetry.graph));
 
 	// with no image views yet, VK_DestroySwapchain() only has the swapchain to
 	// destroy if this fails
@@ -7535,6 +7571,10 @@ static void VK_InitSceneColorImage(VkImage image, VkImageLayout finalLayout, VkA
 // into the buffer.
 #define VK_ANTILAG_STATS_INTERVAL_US 500000
 #define VK_ANTILAG_TIMINGS_MAX       8
+// A stamped input older than this is not a usable latency sample (the client
+// stalled or RE_AntiLagInput stopped being called); guards the OFF-backend
+// fallback sample against unbounded growth.
+#define VK_ANTILAG_SAMPLE_STALE_US   1000000
 
 /**
  * @brief Stamps one NVIDIA Reflex latency marker with this frame's monotonic
@@ -7665,6 +7705,14 @@ static void VK_AntiLagUpdateTelemetry(void)
 		sampleMs   = (double)(nowUs - vk.antiLagInputTimestampUs) / 1000.0;
 		haveSample = qtrue;
 	}
+	else if (vk.antiLagInputTimestampUs != 0 && nowUs - vk.antiLagInputTimestampUs <= VK_ANTILAG_SAMPLE_STALE_US)
+	{
+		// continuous baseline with the backend off (or no driver report): VK_AntiLagInput()
+		// stamps every frame while r_vkAntiLagStats > 0, so the engine clock spanning
+		// input-to-post-present lets OFF vs ON latency be compared live
+		sampleMs   = (double)(nowUs - vk.antiLagInputTimestampUs) / 1000.0;
+		haveSample = qtrue;
+	}
 	else
 	{
 		return; // nothing attributable this frame
@@ -7681,14 +7729,25 @@ static void VK_AntiLagUpdateTelemetry(void)
 		{
 			vk.telemetry.emaMs += 0.1 * (sampleMs - vk.telemetry.emaMs); // EMA, alpha = 0.1
 		}
+
+		// sliding window for the on-screen graph (r_vkAntiLagStats >= 2)
+		memmove(vk.telemetry.graph, vk.telemetry.graph + 1, (VK_ANTILAG_GRAPH_SAMPLES - 1) * sizeof(float));
+		vk.telemetry.graph[VK_ANTILAG_GRAPH_SAMPLES - 1] = (float)sampleMs;
 	}
 
 	if (nowUs - vk.telemetry.lastPrintUs >= VK_ANTILAG_STATS_INTERVAL_US)
 	{
-		if (vk.telemetry.frameCount > 0)
+		// console modes only (r_vkAntiLagStats 1 or 3); mode 2 is graph-only
+		if (vk.telemetry.frameCount > 0 &&
+		    (r_vkAntiLagStats->integer == 1 || r_vkAntiLagStats->integer == 3))
 		{
-			Ren_Print("Vulkan: anti-lag input-to-present %.2f ms EMA (%u frames, %u without report)\n",
-			          vk.telemetry.emaMs, vk.telemetry.frameCount, vk.telemetry.droppedFrames);
+			const char *backend = vk.nvLowLatency2 ? "NVIDIA Reflex" :
+			                      (vk.amdAntiLagSupported ? "AMD Anti-Lag" : "none");
+			const char *state   = (r_vkAntiLag == NULL || r_vkAntiLag->integer == 0) ? "off" :
+			                      (r_vkAntiLag->integer == 2 ? "on + fps limiter" : "on");
+
+			Ren_Print("Vulkan: anti-lag [%s | %s] input-to-present %.2f ms EMA (%u frames, %u without report)\n",
+			          backend, state, vk.telemetry.emaMs, vk.telemetry.frameCount, vk.telemetry.droppedFrames);
 		}
 
 		vk.telemetry.frameCount    = 0;
@@ -7719,6 +7778,14 @@ void VK_AntiLagInput(void)
 	// one ID per engine frame: NV markers, VkLatencySubmissionPresentIdNV /
 	// VkPresentIdKHR attribution and the AMD frameIndex of both stages use it.
 	++vk.presentIdCounter;
+
+	// continuous input-to-present baseline for r_vkAntiLagStats: stamp every frame
+	// even with the backend off (r_vkAntiLag 0), so OFF vs ON latency can be
+	// compared live; VK_AntiLagUpdateTelemetry() consumes it as a fallback sample.
+	if (r_vkAntiLagStats != NULL && r_vkAntiLagStats->integer > 0)
+	{
+		vk.antiLagInputTimestampUs = VK_AntiLagClockUs();
+	}
 
 	if (vk.nvLowLatency2)
 	{
@@ -7818,6 +7885,7 @@ void VK_AntiLagInput(void)
 		vk.telemetry.frameCount    = 0;
 		vk.telemetry.droppedFrames = 0;
 		vk.telemetry.lastPrintUs   = VK_AntiLagClockUs();
+		Com_Memset(vk.telemetry.graph, 0, sizeof(vk.telemetry.graph));
 	}
 }
 
@@ -7834,6 +7902,314 @@ qboolean VK_AntiLagIsPacingFPS(void)
 
 	// the driver-side FPS limit only exists with a usable low-latency backend
 	return (vk.nvLowLatency2 || vk.amdAntiLagSupported) ? qtrue : qfalse;
+}
+
+// 7-segment overlay layout, in base pixels tuned for 1080p and scaled at draw
+// time by r_vkAntiLagStatsScale * glConfig.vidHeight / 1080 so the overlay keeps
+// a constant apparent size on any resolution: graph area (VK_ANTILAG_OV_COLS
+// samples, newest right) plus a right-aligned digit block. The graph vertical
+// scale auto-fits to the window peak with VK_ANTILAG_OV_MIN_SCALE_MS as floor
+// (sub-2 ms latencies keep their 0.1 ms detail visible); dynamic colour tiers
+// are realistic input-to-present bounds.
+#define VK_ANTILAG_OV_COLS         120   // samples drawn per frame
+#define VK_ANTILAG_OV_GRAPH_W      (VK_ANTILAG_OV_COLS * 1.0f)
+#define VK_ANTILAG_OV_GRAPH_H       40.0f
+#define VK_ANTILAG_OV_MIN_SCALE_MS  2.0f // auto vertical scale floor: keeps 0.1 ms variations visible
+#define VK_ANTILAG_OV_TIER_GREEN_MS 2.0f // r_vkAntiLagStatsColor 0: < 2 ms green, 2..5 yellow, > 5 red
+#define VK_ANTILAG_OV_TIER_YELLOW_MS 5.0f
+#define VK_ANTILAG_OV_DIGIT_W       7.0f
+#define VK_ANTILAG_OV_DIGIT_H     13.0f
+#define VK_ANTILAG_OV_DIGIT_GAP    2.0f
+#define VK_ANTILAG_OV_DOT_W        3.0f
+#define VK_ANTILAG_OV_DIGIT_AREA  30.0f // widest block: "9.99" with the point
+#define VK_ANTILAG_OV_PAD          4.0f
+
+/**
+ * @brief One 7-segment digit as seven 2D rectangles (no font loading); the
+ * caller sets the colour with RE_SetColor() beforehand. Geometry is defined in
+ * base 7x13 px units and multiplied by s (overlay scale).
+ */
+static void VK_DrawAntiLagDigit(float x, float y, int digit, float s)
+{
+	// segment bits: a=top b=upper-right c=lower-right d=bottom e=lower-left f=upper-left g=middle
+	static const int segMap[10] = { 63, 6, 91, 79, 102, 109, 125, 7, 127, 111 };
+	int              segs;
+
+	if (digit < 0 || digit > 9)
+	{
+		return;
+	}
+	segs = segMap[digit];
+
+	if (segs & 1)  { RE_StretchPic(x + 1.0f * s, y,            5.0f * s, 2.0f * s, 0, 0, 0, 0, tr.whiteShader->index); } // a
+	if (segs & 2)  { RE_StretchPic(x + 5.0f * s, y + 1.0f * s,  2.0f * s, 5.0f * s, 0, 0, 0, 0, tr.whiteShader->index); } // b
+	if (segs & 4)  { RE_StretchPic(x + 5.0f * s, y + 7.0f * s,  2.0f * s, 5.0f * s, 0, 0, 0, 0, tr.whiteShader->index); } // c
+	if (segs & 8)  { RE_StretchPic(x + 1.0f * s, y + 11.0f * s, 5.0f * s, 2.0f * s, 0, 0, 0, 0, tr.whiteShader->index); } // d
+	if (segs & 16) { RE_StretchPic(x,             y + 7.0f * s, 2.0f * s, 5.0f * s, 0, 0, 0, 0, tr.whiteShader->index); } // e
+	if (segs & 32) { RE_StretchPic(x,             y + 1.0f * s, 2.0f * s, 5.0f * s, 0, 0, 0, 0, tr.whiteShader->index); } // f
+	if (segs & 64) { RE_StretchPic(x + 1.0f * s, y + 6.0f * s,  5.0f * s, 2.0f * s, 0, 0, 0, 0, tr.whiteShader->index); } // g
+}
+
+/**
+ * @brief Overlay stroke/digit colour for a latency in ms: r_vkAntiLagStatsColor
+ * 0 picks green (< VK_ANTILAG_OV_TIER_GREEN_MS), yellow (up to
+ * VK_ANTILAG_OV_TIER_YELLOW_MS) or red; 1..4 force green/cyan/yellow/white.
+ */
+static void VK_AntiLagOverlayColor(float ms, int selector, float out[4])
+{
+	switch (selector)
+	{
+	case 1: out[0] = 0.2f; out[1] = 0.9f; out[2] = 0.2f; break; // green
+	case 2: out[0] = 0.2f; out[1] = 0.9f; out[2] = 0.9f; break; // cyan
+	case 3: out[0] = 0.9f; out[1] = 0.9f; out[2] = 0.2f; break; // yellow
+	case 4: out[0] = 1.0f; out[1] = 1.0f; out[2] = 1.0f; break; // white
+	default:
+		if (ms < VK_ANTILAG_OV_TIER_GREEN_MS)
+		{
+			out[0] = 0.2f; out[1] = 0.9f; out[2] = 0.2f;
+		}
+		else if (ms < VK_ANTILAG_OV_TIER_YELLOW_MS)
+		{
+			out[0] = 0.9f; out[1] = 0.9f; out[2] = 0.2f;
+		}
+		else
+		{
+			out[0] = 0.9f; out[1] = 0.2f; out[2] = 0.2f;
+		}
+		break;
+	}
+	out[3] = 1.0f;
+}
+
+/**
+ * @brief r_vkAntiLagStats >= 2 on-screen telemetry (MangoHud/lagometer style):
+ * translucent box + border, a continuous seismograph-style latency trace with
+ * an auto-fitted vertical scale and the EMA value in ms as 7-segment digits
+ * with a dark shadow - all plain 2D rectangles through RE_SetColor/RE_StretchPic
+ * with the internal white shader (no font loading). Geometry is laid out for
+ * 1080p and scaled by r_vkAntiLagStatsScale * vidHeight / 1080; colours come
+ * from r_vkAntiLagStatsColor (0 = dynamic green/yellow/red tiers). The graph
+ * skips unfilled samples (0) without breaking the trace continuity. Called
+ * from RE_EndFrame() ahead of the swap command so it lands in the frame being
+ * presented.
+ */
+void VK_DrawAntiLagStatsOverlay(void)
+{
+	float     boxColor[4], edgeColor[4], strokeColor[4], shadowColor[4];
+	float     x, y, alpha, scale, contentW, digitX, digitY, gx;
+	float     graphW, graphH, digitGap, dotW, digitArea, pad, shOff, strokeW;
+	float     scaleMs, ms, colX, yTop, yPrev, lo, hi, totalW;
+	qboolean  prevValid;
+	qhandle_t white;
+	int       mode, a, colorSel, glyphs[4], numGlyphs;
+	double    emaMs;
+
+	if (!vk.initialized || vk.restartPending || tr.whiteShader == NULL)
+	{
+		return;
+	}
+
+	mode = (r_vkAntiLagStats != NULL) ? r_vkAntiLagStats->integer : 0;
+	if (mode < 2)
+	{
+		return;
+	}
+
+	white    = tr.whiteShader->index;
+	x        = (r_vkAntiLagStatsX != NULL) ? r_vkAntiLagStatsX->value : 8.0f;
+	y        = (r_vkAntiLagStatsY != NULL) ? r_vkAntiLagStatsY->value : 8.0f;
+	alpha    = (r_vkAntiLagStatsAlpha != NULL) ? r_vkAntiLagStatsAlpha->value : 0.5f;
+	colorSel = (r_vkAntiLagStatsColor != NULL) ? r_vkAntiLagStatsColor->integer : 0;
+
+	// constant apparent size on any resolution: the base layout is tuned for 1080p
+	scale = ((r_vkAntiLagStatsScale != NULL) ? r_vkAntiLagStatsScale->value : 1.0f);
+	if (glConfig.vidHeight > 0)
+	{
+		scale *= glConfig.vidHeight / 1080.0f;
+	}
+	graphW    = VK_ANTILAG_OV_GRAPH_W * scale;
+	graphH    = VK_ANTILAG_OV_GRAPH_H * scale;
+	digitGap  = VK_ANTILAG_OV_DIGIT_GAP * scale;
+	dotW      = VK_ANTILAG_OV_DOT_W * scale;
+	digitArea = VK_ANTILAG_OV_DIGIT_AREA * scale;
+	pad       = VK_ANTILAG_OV_PAD * scale;
+	shOff     = (scale >= 1.0f) ? scale : 1.0f; // digit shadow offset: 1 px at the 1080p reference
+
+	// digit block: 2 decimals below 10 ms ("0.24"), 1 decimal from 10.0 to 99.9
+	// ("42.3"), whole milliseconds at >= 100; glyphs[] holds -1 for the point
+	emaMs     = vk.telemetry.emaMs;
+	numGlyphs = 0;
+
+	if (emaMs < 10.0)
+	{
+		int hundredths = (int)(emaMs * 100.0 + 0.5); // 0..999, leading zero kept
+
+		if (hundredths > 999)
+		{
+			hundredths = 999;
+		}
+		glyphs[numGlyphs++] = hundredths / 100;
+		glyphs[numGlyphs++] = -1;
+		glyphs[numGlyphs++] = (hundredths / 10) % 10;
+		glyphs[numGlyphs++] = hundredths % 10;
+	}
+	else if (emaMs < 100.0)
+	{
+		int tenths = (int)(emaMs * 10.0 + 0.5); // 100..999, two integer digits
+
+		if (tenths > 999)
+		{
+			tenths = 999;
+		}
+		glyphs[numGlyphs++] = (tenths / 100) % 10;
+		glyphs[numGlyphs++] = (tenths / 10) % 10;
+		glyphs[numGlyphs++] = -1;
+		glyphs[numGlyphs++] = tenths % 10;
+	}
+	else
+	{
+		int v = (int)(emaMs + 0.5); // whole ms, clamped to 3 digits
+
+		if (v > 999)
+		{
+			v = 999;
+		}
+		if (v >= 100)
+		{
+			glyphs[numGlyphs++] = v / 100;
+		}
+		else if (v >= 10)
+		{
+			glyphs[numGlyphs++] = v / 10;
+		}
+		glyphs[numGlyphs++] = v % 10;
+	}
+
+	totalW = 0.0f;
+	for (a = 0; a < numGlyphs; a++)
+	{
+		totalW += (glyphs[a] < 0) ? (dotW + digitGap)
+		                         : (VK_ANTILAG_OV_DIGIT_W * scale + digitGap);
+	}
+	totalW -= digitGap; // no trailing gap
+
+	contentW = graphW + 6.0f * scale + digitArea;
+	digitX   = x + graphW + 6.0f * scale;
+	digitY   = y + (graphH - VK_ANTILAG_OV_DIGIT_H * scale) / 2.0f;
+
+	// translucent box + 1 px border; r_vkAntiLagStatsAlpha 0 hides both and
+	// leaves the graph and the number floating
+	if (alpha > 0.0f)
+	{
+		boxColor[0] = boxColor[1] = boxColor[2] = 0.0f;
+		boxColor[3] = alpha;
+		RE_SetColor(boxColor);
+		RE_StretchPic(x - pad, y - pad,
+		              contentW + 2.0f * pad, graphH + 2.0f * pad,
+		              0, 0, 0, 0, white);
+
+		edgeColor[0] = edgeColor[1] = edgeColor[2] = 1.0f;
+		edgeColor[3] = alpha;
+		RE_SetColor(edgeColor);
+		RE_StretchPic(x - pad, y - pad,
+		              contentW + 2.0f * pad, 1.0f, 0, 0, 0, 0, white); // top
+		RE_StretchPic(x - pad, y + graphH + pad - 1.0f,
+		              contentW + 2.0f * pad, 1.0f, 0, 0, 0, 0, white); // bottom
+		RE_StretchPic(x - pad, y - pad,
+		              1.0f, graphH + 2.0f * pad, 0, 0, 0, 0, white); // left
+		RE_StretchPic(x + contentW + pad - 1.0f, y - pad,
+		              1.0f, graphH + 2.0f * pad, 0, 0, 0, 0, white); // right
+	}
+
+	// sliding latency trace: one column per sample (oldest left, newest right),
+	// drawn as a continuous seismograph-style line - a vertical segment joining
+	// each sample to the previous one plus a point at the current value. The
+	// vertical scale auto-fits the window peak with VK_ANTILAG_OV_MIN_SCALE_MS
+	// as floor, so 0.1 ms variations stay visible at sub-2 ms latencies.
+	scaleMs = VK_ANTILAG_OV_MIN_SCALE_MS;
+	for (a = 0; a < VK_ANTILAG_GRAPH_SAMPLES; a++)
+	{
+		if (vk.telemetry.graph[a] > scaleMs)
+		{
+			scaleMs = vk.telemetry.graph[a];
+		}
+	}
+
+	strokeW   = (scale >= 1.0f) ? scale : 1.0f; // never sub-pixel, contiguous columns at any scale
+	prevValid = qfalse;
+	for (a = VK_ANTILAG_GRAPH_SAMPLES - VK_ANTILAG_OV_COLS; a < VK_ANTILAG_GRAPH_SAMPLES; a++)
+	{
+		ms   = vk.telemetry.graph[a];
+		if (ms <= 0.0f)
+		{
+			prevValid = qfalse; // unfilled sample: break the trace, don't draw zeros
+			continue;
+		}
+		colX = x + (float)(a - (VK_ANTILAG_GRAPH_SAMPLES - VK_ANTILAG_OV_COLS)) * scale;
+		if (ms > scaleMs)
+		{
+			ms = scaleMs; // safety: the peak pass already bounds this
+		}
+		yTop = y + graphH - (ms / scaleMs) * graphH;
+
+		VK_AntiLagOverlayColor(ms, colorSel, strokeColor);
+		RE_SetColor(strokeColor);
+
+		if (prevValid && yTop != yPrev)
+		{
+			lo = (yTop < yPrev) ? yTop : yPrev;
+			hi = (yTop > yPrev) ? yTop : yPrev;
+			RE_StretchPic(colX, lo, strokeW, hi - lo, 0, 0, 0, 0, white);
+		}
+		RE_StretchPic(colX, yTop - strokeW * 0.5f, strokeW, strokeW, 0, 0, 0, 0, white); // trace point
+
+		yPrev     = yTop;
+		prevValid = qtrue;
+	}
+
+	// EMA value in ms as 7-segment digits, right-aligned in the digit block and
+	// coloured by r_vkAntiLagStatsColor / latency tier; a dark offset copy is
+	// drawn first so the glyphs stay readable when r_vkAntiLagStatsAlpha is 0
+	// (no box behind them). Skipped until the first sample seeds the EMA.
+	if (emaMs > 0.0)
+	{
+		VK_AntiLagOverlayColor((float)emaMs, colorSel, strokeColor);
+
+		shadowColor[0] = shadowColor[1] = shadowColor[2] = 0.05f;
+		shadowColor[3] = 1.0f;
+		RE_SetColor(shadowColor);
+		gx = digitX + digitArea - totalW;
+		for (a = 0; a < numGlyphs; a++)
+		{
+			if (glyphs[a] < 0)
+			{
+				RE_StretchPic(gx + shOff, digitY + (VK_ANTILAG_OV_DIGIT_H - 2.0f) * scale + shOff,
+				              2.0f * scale, 2.0f * scale, 0, 0, 0, 0, white);
+			}
+			else
+			{
+				VK_DrawAntiLagDigit(gx + shOff, digitY + shOff, glyphs[a], scale);
+			}
+			gx += (glyphs[a] < 0) ? (dotW + digitGap) : (VK_ANTILAG_OV_DIGIT_W * scale + digitGap);
+		}
+
+		RE_SetColor(strokeColor);
+		gx = digitX + digitArea - totalW;
+		for (a = 0; a < numGlyphs; a++)
+		{
+			if (glyphs[a] < 0)
+			{
+				// decimal point: small square on the baseline
+				RE_StretchPic(gx, digitY + (VK_ANTILAG_OV_DIGIT_H - 2.0f) * scale,
+				              2.0f * scale, 2.0f * scale, 0, 0, 0, 0, white);
+			}
+			else
+			{
+				VK_DrawAntiLagDigit(gx, digitY, glyphs[a], scale);
+			}
+			gx += (glyphs[a] < 0) ? (dotW + digitGap) : (VK_ANTILAG_OV_DIGIT_W * scale + digitGap);
+		}
+	}
 }
 
 void VK_BeginFrame(void)
