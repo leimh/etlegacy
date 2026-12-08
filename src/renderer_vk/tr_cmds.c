@@ -549,6 +549,28 @@ void RE_EndFrame(int *frontEndMsec, int *backEndMsec)
 }
 
 /**
+ * @brief Engine-facing low-latency entry point, called right before the client
+ * samples input each frame. Drives the active Reflex/Anti-Lag backend (sleep +
+ * input markers, or the Anti-Lag INPUT stage); a no-op with no backend or
+ * r_vkAntiLag 0 - see VK_AntiLagInput(). Must not be called from anywhere else:
+ * the per-frame sleep/markers happen exactly once between presents.
+ */
+void RE_AntiLagInput(void)
+{
+	VK_AntiLagInput();
+}
+
+/**
+ * @brief qtrue while the active low-latency backend paces frames to com_maxfps
+ * on the driver side (r_vkAntiLag 2), so the engine can skip its own frame
+ * pacing sleep and avoid a double throttle.
+ */
+qboolean RE_AntiLagActive(void)
+{
+	return VK_AntiLagIsPacingFPS();
+}
+
+/**
  * @brief RE_RenderToTexture
  * @param[in] textureid
  * @param[in] x

@@ -43,8 +43,10 @@
 #include <vulkan/vulkan.h>
 #include <string.h>
 #include <stdlib.h>
-#ifdef __APPLE__
-#include <time.h>
+#ifndef _WIN32
+#include <time.h> /* clock_gettime(): VK_AntiLagClockUs(), VK_PresentClock() */
+#else
+#include <windows.h> /* QueryPerformanceCounter(): VK_AntiLagClockUs() */
 #endif
 
 #include "vk.h"
@@ -55,6 +57,120 @@
 
 // the embedded SPIR-V shaders (VK_FindShaderCode(), generated at build time)
 #include "vk_shaders.h"
+
+// Optional low-latency extensions: not every Vulkan SDK ships the headers for
+// VK_NV_low_latency2 / VK_AMD_anti_lag yet, so fall back to local declarations
+// copied from the official registry (agent_mem/00_vulkan_sdk_sigs.h). Note that
+// the VK_STRUCTURE_TYPE_* members these structs need still come from the SDK
+// headers; only the types and PFN typedefs are covered here.
+#ifndef VK_NV_LOW_LATENCY_2_SPEC_VERSION
+#define VK_NV_low_latency2 1
+#define VK_NV_LOW_LATENCY_2_SPEC_VERSION  3
+#define VK_NV_LOW_LATENCY_2_EXTENSION_NAME "VK_NV_low_latency2"
+typedef enum VkLatencyMarkerNV {
+	VK_LATENCY_MARKER_SIMULATION_START_NV = 0,
+	VK_LATENCY_MARKER_SIMULATION_END_NV = 1,
+	VK_LATENCY_MARKER_RENDERSUBMIT_START_NV = 2,
+	VK_LATENCY_MARKER_RENDERSUBMIT_END_NV = 3,
+	VK_LATENCY_MARKER_PRESENT_START_NV = 4,
+	VK_LATENCY_MARKER_PRESENT_END_NV = 5,
+	VK_LATENCY_MARKER_INPUT_SAMPLE_NV = 6,
+	VK_LATENCY_MARKER_TRIGGER_FLASH_NV = 7,
+	VK_LATENCY_MARKER_OUT_OF_BAND_RENDERSUBMIT_START_NV = 8,
+	VK_LATENCY_MARKER_OUT_OF_BAND_RENDERSUBMIT_END_NV = 9,
+	VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV = 10,
+	VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_END_NV = 11,
+	VK_LATENCY_MARKER_MAX_ENUM_NV = 0x7FFFFFFF
+} VkLatencyMarkerNV;
+typedef struct VkLatencySleepModeInfoNV {
+	VkStructureType    sType;
+	const void*        pNext;
+	VkBool32           lowLatencyMode;
+	VkBool32           lowLatencyBoost;
+	uint32_t           minimumIntervalUs;
+} VkLatencySleepModeInfoNV;
+typedef struct VkLatencySleepInfoNV {
+	VkStructureType    sType;
+	const void*        pNext;
+	VkSemaphore        signalSemaphore;
+	uint64_t           value;
+} VkLatencySleepInfoNV;
+typedef struct VkSetLatencyMarkerInfoNV {
+	VkStructureType      sType;
+	const void*          pNext;
+	uint64_t             presentID;
+	VkLatencyMarkerNV    marker;
+} VkSetLatencyMarkerInfoNV;
+typedef struct VkLatencyTimingsFrameReportNV {
+	VkStructureType      sType;
+	void*                pNext;
+	uint64_t             presentID;
+	uint64_t             inputSampleTimeUs;
+	uint64_t             simStartTimeUs;
+	uint64_t             simEndTimeUs;
+	uint64_t             renderSubmitStartTimeUs;
+	uint64_t             renderSubmitEndTimeUs;
+	uint64_t             presentStartTimeUs;
+	uint64_t             presentEndTimeUs;
+	uint64_t             driverStartTimeUs;
+	uint64_t             driverEndTimeUs;
+	uint64_t             osRenderQueueStartTimeUs;
+	uint64_t             osRenderQueueEndTimeUs;
+	uint64_t             gpuRenderStartTimeUs;
+	uint64_t             gpuRenderEndTimeUs;
+} VkLatencyTimingsFrameReportNV;
+typedef struct VkGetLatencyMarkerInfoNV {
+	VkStructureType                   sType;
+	const void*                       pNext;
+	uint32_t                          timingCount;
+	VkLatencyTimingsFrameReportNV*    pTimings;
+} VkGetLatencyMarkerInfoNV;
+typedef void (VKAPI_PTR *PFN_vkSetLatencySleepModeNV)(VkDevice device, VkSwapchainKHR swapchain, const VkLatencySleepModeInfoNV* pSleepModeInfo);
+typedef VkResult (VKAPI_PTR *PFN_vkLatencySleepNV)(VkDevice device, VkSwapchainKHR swapchain, const VkLatencySleepInfoNV* pSleepInfo);
+typedef void (VKAPI_PTR *PFN_vkSetLatencyMarkerNV)(VkDevice device, VkSwapchainKHR swapchain, const VkSetLatencyMarkerInfoNV* pLatencyMarkerInfo);
+typedef void (VKAPI_PTR *PFN_vkGetLatencyTimingsNV)(VkDevice device, VkSwapchainKHR swapchain, VkGetLatencyMarkerInfoNV* pLatencyMarkerInfo);
+#endif // VK_NV_LOW_LATENCY_2_SPEC_VERSION
+
+// Same treatment for VK_AMD_anti_lag: the extension is newer than some SDKs ship.
+#ifndef VK_AMD_ANTI_LAG_SPEC_VERSION
+#define VK_AMD_anti_lag 1
+#define VK_AMD_ANTI_LAG_SPEC_VERSION      1
+#define VK_AMD_ANTI_LAG_EXTENSION_NAME    "VK_AMD_anti_lag"
+typedef enum VkAntiLagModeAMD {
+	VK_ANTI_LAG_MODE_DRIVER_CONTROL_AMD = 0,
+	VK_ANTI_LAG_MODE_ON_AMD = 1,
+	VK_ANTI_LAG_MODE_OFF_AMD = 2,
+	VK_ANTI_LAG_MODE_MAX_ENUM_AMD = 0x7FFFFFFF
+} VkAntiLagModeAMD;
+typedef enum VkAntiLagStageAMD {
+	VK_ANTI_LAG_STAGE_INPUT_AMD = 0,
+	VK_ANTI_LAG_STAGE_PRESENT_AMD = 1,
+	VK_ANTI_LAG_STAGE_MAX_ENUM_AMD = 0x7FFFFFFF
+} VkAntiLagStageAMD;
+typedef struct VkAntiLagPresentationInfoAMD {
+	VkStructureType      sType;
+	void*                pNext;
+	VkAntiLagStageAMD    stage;
+	uint64_t             frameIndex;
+} VkAntiLagPresentationInfoAMD;
+typedef struct VkAntiLagDataAMD {
+	VkStructureType                        sType;
+	const void*                            pNext;
+	VkAntiLagModeAMD                       mode;
+	uint32_t                               maxFPS;
+	const VkAntiLagPresentationInfoAMD*    pPresentationInfo;
+} VkAntiLagDataAMD;
+typedef void (VKAPI_PTR *PFN_vkAntiLagUpdateAMD)(VkDevice device, const VkAntiLagDataAMD* pData);
+#endif // VK_AMD_ANTI_LAG_SPEC_VERSION
+
+// VK_KHR_present_id: registered dependency of VK_NV_low_latency2, carries the
+// presentIDs used for frame attribution. The extension name string is stable,
+// so provide it even if the SDK headers predate it; VkPhysicalDevicePresentIdFeaturesKHR
+// and its VK_STRUCTURE_TYPE member still come from the SDK headers.
+#ifndef VK_KHR_PRESENT_ID_EXTENSION_NAME
+#define VK_KHR_present_id 1
+#define VK_KHR_PRESENT_ID_EXTENSION_NAME "VK_KHR_present_id"
+#endif
 
 #define VK_MAX_SWAPCHAIN_IMAGES 8
 
@@ -273,11 +389,22 @@ typedef struct
 	int late;                                              // skipped refreshes in a row
 	int lateCount;                                         // late landings since lastBackoff
 	qboolean seeking;
-} vkPresentPacing_t;
+}
+ vkPresentPacing_t;
+
+// Latency telemetry (r_vkAntiLagStats): EMA of input-to-present latency, with a print throttle so a busy console doesn't flood the log.
+typedef struct
+{
+	qboolean  enabled;         // r_vkAntiLagStats > 0
+	int64_t   lastPrintUs;     // VK_AntiLagClockUs() of the last print
+	double    emaMs;           // exponential moving average (alpha 0.1)
+	uint32_t  frameCount;      // frames since the last print
+	uint32_t  droppedFrames;   // frames without a driver report
+} vkAntiLagTelemetry_t;
 
 typedef struct
 {
-	VkInstance instance;
+	VkInstance instance;     // instance the device was created from
 	uint32_t instanceVersion;                              // VK_API_VERSION_1_0 or _1_2 (see VK_CreateInstance)
 	VkSurfaceKHR surface;
 	VkPhysicalDevice physicalDevice;
@@ -713,7 +840,26 @@ typedef struct
 	qboolean initialized;
 	uint32_t currentImageIndex;
 	vkPresentPacing_t pacing;
-} vkContext_t;
+
+	// --- Anti-Lag / Reflex state ---
+	uint64_t presentIdCounter;            // strictly monotonic across swapchain recreation; only reset by vid_restart
+	int64_t  antiLagInputTimestampUs;     // VK_AntiLagClockUs() captured at the input stage
+	vkAntiLagTelemetry_t telemetry;
+
+	// AMD Anti-Lag
+	qboolean amdAntiLagSupported;         // extension available on this device
+	qboolean amdAntiLagActiveState;       // last MODE_ON/OFF state sent to the driver
+
+	// NVIDIA Reflex (VK_NV_low_latency2)
+	qboolean   nvLowLatency2;           // extension enabled and PFNs resolved
+	uint32_t   nvLowLatency2SpecVersion;// advertised specVersion; VkLatencySubmissionPresentIdNV attribution needs >= 3
+	qboolean   nvFramePaced;              // markers active this frame
+	VkSemaphore nvLatencySemaphore;       // timeline semaphore for vkLatencySleepNV (Vulkan 1.2+)
+	uint64_t   nvLatencySleepValue;       // monotonic value signaled on it
+	uint32_t   nvLastMinimumIntervalUs;   // cached: skips redundant sleep-mode calls
+	qboolean   nvLastLowLatencyMode;      // cached lowLatencyMode of the last call
+}
+ vkContext_t;
 
 static vkContext_t vk;
 
@@ -788,6 +934,8 @@ static PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
 VK_GLOBAL_FUNCS(VK_DEFINE_FUNC)
 VK_INSTANCE_FUNCS(VK_DEFINE_FUNC)
 VK_DEVICE_FUNCS(VK_DEFINE_FUNC)
+// Optional low-latency entry points: may stay NULL on unsupported hardware
+VK_OPTIONAL_DEVICE_FUNCS(VK_DEFINE_FUNC)
 #undef VK_DEFINE_FUNC
 
 /**
@@ -835,6 +983,13 @@ static qboolean VK_LoadDeviceFunctions(void)
 	VK_DEVICE_FUNCS(VK_LOAD_FUNC)
 #undef VK_LOAD_FUNC
 
+	// optional device-extension functions: absence is fine (Intel GPUs,
+	// old drivers), the backend selection checks them for NULL
+#define VK_LOAD_OPT_FUNC(name) \
+		name = (PFN_ ## name)vkGetDeviceProcAddr(vk.device, #name);
+	VK_OPTIONAL_DEVICE_FUNCS(VK_LOAD_OPT_FUNC)
+#undef VK_LOAD_OPT_FUNC
+
 	return qtrue;
 }
 
@@ -844,6 +999,7 @@ static void VK_ClearFunctions(void)
 	VK_GLOBAL_FUNCS(VK_CLEAR_FUNC)
 	VK_INSTANCE_FUNCS(VK_CLEAR_FUNC)
 	VK_DEVICE_FUNCS(VK_CLEAR_FUNC)
+	VK_OPTIONAL_DEVICE_FUNCS(VK_CLEAR_FUNC)
 #undef VK_CLEAR_FUNC
 	vkGetInstanceProcAddr = NULL;
 }
@@ -1609,7 +1765,7 @@ static qboolean VK_CreateLogicalDevice(void)
 	VkPhysicalDeviceFeatures         deviceFeatures;
 	VkPhysicalDeviceVulkan12Features features12;
 	VkDeviceCreateInfo               createInfo;
-	const char                       *deviceExtensions[8] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+	const char                       *deviceExtensions[8] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
 	uint32_t                         deviceExtensionCount = 1;
 	qboolean                         hasDisplayTiming     = qfalse;
 	uint32_t                         availableExtCount = 0, i;
@@ -1617,11 +1773,31 @@ static qboolean VK_CreateLogicalDevice(void)
 	qboolean                         hasDeviceFault  = qfalse;
 	qboolean                         hasMemoryBudget = qfalse;
 #ifdef VK_EXT_full_screen_exclusive
-	qboolean hasFullscreenExclusive = qfalse;
+	qboolean                         hasFullscreenExclusive = qfalse;
 #endif
+	// Anti-lag backend state (r_vkAntiLag*): haveNV/haveAMD come from the device
+	// extension scan below and get refined per r_vkAntiLagBackend, the advertised
+	// VK_KHR_present_id dependency and the Vulkan 1.2 feature query; wantNV/wantAMD
+	// flag the latched cvar-forced choice; nvLowLatency2SpecVersion is kept for the
+	// frame path (explicit VkLatencySubmissionPresentIdNV attribution needs >= 3);
+	// nvLatencySemaphoreAvailable tracks timeline semaphore usability once the
+	// logical device is up.
+	qboolean                         haveNV  = qfalse;
+	qboolean                         haveAMD = qfalse;
+	qboolean                         havePresentId = qfalse;
+	qboolean                         wantNV  = qfalse;
+	qboolean                         wantAMD = qfalse;
+	qboolean                         nvOk    = qfalse;
+	qboolean                         amdOk   = qfalse;
+	uint32_t                         nvLowLatency2SpecVersion = 0;
+	qboolean                         nvLatencySemaphoreAvailable = qfalse;
 #ifdef VK_EXT_device_fault
 	VkPhysicalDeviceFaultFeaturesEXT faultFeatures;
 #endif
+	// Queried against the device below and then chained onto createInfo.pNext when
+	// their backend is selected (VK_KHR_present_id for Reflex, antiLag for AMD)
+	VkPhysicalDevicePresentIdFeaturesKHR presentIdFeatures;
+	VkPhysicalDeviceAntiLagFeaturesAMD   amdFeatures;
 
 	Com_Memset(queueCreateInfos, 0, sizeof(queueCreateInfos));
 
@@ -1730,6 +1906,19 @@ static qboolean VK_CreateLogicalDevice(void)
 					hasFullscreenExclusive = qtrue;
 				}
 #endif
+				else if (!strcmp(availableExt[i].extensionName, VK_NV_LOW_LATENCY_2_EXTENSION_NAME))
+				{
+					haveNV = qtrue;
+					nvLowLatency2SpecVersion = availableExt[i].specVersion;
+				}
+				else if (!strcmp(availableExt[i].extensionName, VK_AMD_ANTI_LAG_EXTENSION_NAME))
+				{
+					haveAMD = qtrue;
+				}
+				else if (!strcmp(availableExt[i].extensionName, VK_KHR_PRESENT_ID_EXTENSION_NAME))
+				{
+					havePresentId = qtrue;
+				}
 			}
 		}
 		if (availableExt)
@@ -1860,6 +2049,138 @@ static qboolean VK_CreateLogicalDevice(void)
 	}
 #endif
 
+	if ((r_vkAntiLag->integer > 0 || r_vkAntiLagStats->integer > 0) &&
+	    haveNV == qfalse && haveAMD == qfalse)
+	{
+		Ren_Print("Vulkan: r_vkAntiLag enabled but no anti-lag extension is available\n");
+	}
+
+	vk.nvLowLatency2     = qfalse;
+	vk.amdAntiLagSupported = qfalse;
+	vk.amdAntiLagActiveState = qfalse;
+	vk.nvFramePaced      = qfalse;
+	vk.telemetry.enabled  = qfalse;
+	vk.nvLowLatency2SpecVersion = nvLowLatency2SpecVersion;
+
+	// r_vkAntiLagBackend is latched at device creation: 0 = auto (prefer NV, fall back to
+	// AMD), 1 = force VK_NV_low_latency2, 2 = force VK_AMD_anti_lag. A forced but
+	// unavailable backend degrades with Ren_Warning instead of silently switching.
+	wantNV  = (r_vkAntiLagBackend->integer == 1) ? qtrue : qfalse;
+	wantAMD = (r_vkAntiLagBackend->integer == 2) ? qtrue : qfalse;
+
+	{
+		PFN_vkGetPhysicalDeviceFeatures2 getFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2)vkGetInstanceProcAddr(vk.instance, "vkGetPhysicalDeviceFeatures2");
+		VkPhysicalDeviceVulkan12Features supported12;
+		VkPhysicalDeviceFeatures2        features2;
+		VkPhysicalDeviceProperties       props;
+
+		// timelineSemaphore is not part of VkPhysicalDeviceFeatures: query it through the
+		// Vulkan 1.2 feature struct, like the bindless probe above, alongside the backend
+		// feature structs (only chained for extensions the device advertises). They stay
+		// zeroed (unsupported) when the query is unavailable, which demotes both backends.
+		Com_Memset(&supported12, 0, sizeof(supported12));
+		supported12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+		Com_Memset(&presentIdFeatures, 0, sizeof(presentIdFeatures));
+		presentIdFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR;
+		Com_Memset(&amdFeatures, 0, sizeof(amdFeatures));
+		amdFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD;
+		Com_Memset(&features2, 0, sizeof(features2));
+		features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+
+		if (haveNV && haveAMD)
+		{
+			features2.pNext         = &presentIdFeatures;
+			presentIdFeatures.pNext = &amdFeatures;
+			amdFeatures.pNext       = &supported12;
+		}
+		else if (haveNV)
+		{
+			features2.pNext         = &presentIdFeatures;
+			presentIdFeatures.pNext = &supported12;
+		}
+		else if (haveAMD)
+		{
+			features2.pNext         = &amdFeatures;
+			amdFeatures.pNext       = &supported12;
+		}
+		else
+		{
+			features2.pNext = &supported12;
+		}
+
+		if (getFeatures2 && vk.instanceVersion >= VK_API_VERSION_1_2)
+		{
+			getFeatures2(vk.physicalDevice, &features2);
+		}
+		vkGetPhysicalDeviceProperties(vk.physicalDevice, &props);
+
+		// Reflex needs the timeline semaphore plus its registered dependency VK_KHR_present_id
+		// (advertised and with the presentId feature); AMD only needs its own antiLag feature.
+		// r_vkBindless plays no part in either decision.
+		nvOk = haveNV && havePresentId && vk.instanceVersion >= VK_API_VERSION_1_2 &&
+		       props.apiVersion >= VK_API_VERSION_1_2 && supported12.timelineSemaphore == VK_TRUE &&
+		       presentIdFeatures.presentId == VK_TRUE;
+		amdOk = haveAMD && vk.instanceVersion >= VK_API_VERSION_1_2 &&
+		        props.apiVersion >= VK_API_VERSION_1_2 && amdFeatures.antiLag == VK_TRUE;
+
+		if (wantNV)
+		{
+			haveNV  = nvOk ? qtrue : qfalse;
+			haveAMD = qfalse; // a forced choice never falls back to the other backend
+			if (!haveNV)
+			{
+				Ren_Warning("Vulkan: r_vkAntiLagBackend 1 forces NVIDIA Reflex but this device cannot provide it\n");
+			}
+		}
+		else if (wantAMD)
+		{
+			haveAMD = amdOk ? qtrue : qfalse;
+			haveNV  = qfalse;
+			if (!haveAMD)
+			{
+				Ren_Warning("Vulkan: r_vkAntiLagBackend 2 forces AMD Anti-Lag but this device cannot provide it\n");
+			}
+		}
+		else // auto: prefer NV, fall back to AMD
+		{
+			haveNV  = nvOk ? qtrue : qfalse;
+			haveAMD = (!haveNV && amdOk) ? qtrue : qfalse;
+		}
+	}
+
+	// Chain the selected backend's feature structs onto createInfo.pNext and enable
+	// their device extensions. VK_NV_low_latency2 defines no feature struct of its own,
+	// but its registered dependency VK_KHR_present_id needs VkPhysicalDevicePresentIdFeaturesKHR
+	// (presentId) chained alongside features12.timelineSemaphore that vkLatencySleepNV paces
+	// through; VK_AMD_anti_lag needs VkPhysicalDeviceAntiLagFeaturesAMD (antiLag). Both were
+	// verified supported by the query above, and neither path requires r_vkBindless.
+	vk.nvLowLatency2      = haveNV ? qtrue : qfalse;
+	vk.amdAntiLagSupported = haveAMD ? qtrue : qfalse;
+	vk.amdAntiLagActiveState = haveAMD ? qtrue : qfalse;
+	if (haveNV)
+	{
+		features12.timelineSemaphore = VK_TRUE;
+		if (!vk.bindless)
+		{
+			// features12 only reaches createInfo.pNext through the bindless probe; chain it
+			// here so timelineSemaphore gets requested, keeping any fault chain underneath.
+			features12.pNext = (void *)createInfo.pNext;
+			createInfo.pNext = &features12;
+		}
+		presentIdFeatures.presentId = VK_TRUE;
+		presentIdFeatures.pNext     = (void *)createInfo.pNext;
+		createInfo.pNext            = &presentIdFeatures;
+		deviceExtensions[deviceExtensionCount++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
+		deviceExtensions[deviceExtensionCount++] = VK_NV_LOW_LATENCY_2_EXTENSION_NAME;
+	}
+	if (haveAMD)
+	{
+		amdFeatures.antiLag = VK_TRUE;
+		amdFeatures.pNext   = (void *)createInfo.pNext;
+		createInfo.pNext   = &amdFeatures;
+		deviceExtensions[deviceExtensionCount++] = VK_AMD_ANTI_LAG_EXTENSION_NAME;
+	}
+
 	createInfo.pQueueCreateInfos       = queueCreateInfos;
 	createInfo.queueCreateInfoCount    = queueCreateInfoCount;
 	createInfo.pEnabledFeatures        = &deviceFeatures;
@@ -1881,6 +2202,62 @@ static qboolean VK_CreateLogicalDevice(void)
 	vk.pacing.getPastPresentationTiming = hasDisplayTiming ? (PFN_vkGetPastPresentationTimingGOOGLE)vkGetDeviceProcAddr(vk.device, "vkGetPastPresentationTimingGOOGLE") : NULL;
 	vk.pacing.getRefreshCycleDuration   = hasDisplayTiming ? (PFN_vkGetRefreshCycleDurationGOOGLE)vkGetDeviceProcAddr(vk.device, "vkGetRefreshCycleDurationGOOGLE") : NULL;
 	Ren_Developer("Vulkan: device fault reports %s\n", hasDeviceFault ? "on" : "off");
+
+	// --- Anti-Lag backends: validate the extension entry points the driver actually exports.
+	// vkGetDeviceProcAddr resolves them as file-scope statics in VK_LoadDeviceFunctions; a
+	// missing PFN makes the enabled feature useless, so demote the backend before the timeline
+	// semaphore below is created. The extensions stay enabled on the device (enabling without
+	// calling any of their functions is valid per spec); only these flags gate later use.
+	if (vk.nvLowLatency2 && (!vkSetLatencySleepModeNV || !vkLatencySleepNV || !vkSetLatencyMarkerNV))
+	{
+		Ren_Print("Vulkan: NV_low_latency2 PFNs unresolved; disabling NVIDIA Reflex backend\n");
+		vk.nvLowLatency2 = qfalse;
+	}
+	if (vk.amdAntiLagSupported && !vkAntiLagUpdateAMD)
+	{
+		Ren_Print("Vulkan: AMD_anti_lag PFN unresolved; disabling AMD Anti-Lag backend\n");
+		vk.amdAntiLagSupported = qfalse;
+	}
+
+	// Timeline semaphore required by vkLatencySleepNV (VUID-VkLatencySleepInfoNV-signalSemaphore-09361):
+	// only created when the Reflex backend survived the PFN check above, i.e. all of
+	// vkSetLatencySleepModeNV / vkLatencySleepNV / vkSetLatencyMarkerNV resolved non-NULL.
+	if (vk.nvLowLatency2)
+	{
+		VkSemaphoreTypeCreateInfo typeInfo;
+		VkSemaphoreCreateInfo     semInfo;
+
+		// The type struct chains onto the base create info through pNext: a plain
+		// vkCreateSemaphore would otherwise hand back a binary semaphore.
+		Com_Memset(&typeInfo, 0, sizeof(typeInfo));
+		typeInfo.sType         = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+		typeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+		typeInfo.initialValue  = 0;
+
+		Com_Memset(&semInfo, 0, sizeof(semInfo));
+		semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+		semInfo.pNext = &typeInfo;
+
+		if (!VK_CheckResult(vkCreateSemaphore(vk.device, &semInfo, NULL, &vk.nvLatencySemaphore), "timeline semaphore"))
+		{
+			Ren_Print("Vulkan: failed to create timeline semaphore for anti-lag\n");
+			vk.nvLatencySemaphore = VK_NULL_HANDLE;
+			nvLatencySemaphoreAvailable = qfalse; // demote gracefully; markers/sleep work even without a semaphore
+		}
+		else
+		{
+			nvLatencySemaphoreAvailable = qtrue;
+		}
+	}
+
+	if (vk.nvLowLatency2)
+	{
+		Ren_Developer("Vulkan: NVIDIA Reflex backend active (VK_NV_low_latency2 rev %u), timeline semaphore: %s\n", vk.nvLowLatency2SpecVersion, nvLatencySemaphoreAvailable ? "available" : "unavailable");
+	}
+	else
+	{
+		Ren_Developer("Vulkan: Anti-Lag backend: %s\n", vk.amdAntiLagSupported ? "AMD Anti-Lag" : "none");
+	}
 
 	return qtrue;
 }
@@ -1947,6 +2324,104 @@ static qboolean VK_PresentWantsClock(void)
 }
 
 /**
+ * @brief monotonic microsecond clock for the anti-lag telemetry and input stamps.
+ * The engine's Sys_Microseconds() is not visible to a dlopen'ed renderer module
+ * (RENDERER_DYNAMIC builds resolve engine services only through refimport_t), so
+ * the renderer keeps its own clock. Only differences between two readings are
+ * ever consumed, so any monotonic epoch works.
+ */
+static int64_t VK_AntiLagClockUs(void)
+{
+#ifdef _WIN32
+	static LARGE_INTEGER freq;
+	static qboolean      freqReady = qfalse;
+	LARGE_INTEGER        count;
+
+	if (!freqReady)
+	{
+		if (QueryPerformanceFrequency(&freq) == 0 || freq.QuadPart == 0)
+		{
+			return 0; // no high-resolution clock available; telemetry degrades to "no sample"
+		}
+		freqReady = qtrue;
+	}
+	QueryPerformanceCounter(&count);
+	return (int64_t)((double)count.QuadPart * 1000000.0 / (double)freq.QuadPart);
+#else
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000000LL + (int64_t)ts.tv_nsec / 1000LL;
+#endif
+}
+
+/**
+ * @brief (Re)applies the NVIDIA Reflex sleep-mode configuration to the current
+ * swapchain. Low latency mode is per-swapchain state (spec 40.12.2), so a newly
+ * created swapchain starts with it off and the configuration must be re-armed
+ * after every swapchain creation/recreation; elsewhere vkSetLatencySleepModeNV
+ * is only called when r_vkAntiLag or com_maxfps change the desired parameters,
+ * except when force is set (a rebuilt swapchain never saw the cached config).
+ */
+static void VK_NvApplySleepMode(qboolean force)
+{
+	qboolean wantEnabled;
+	uint32_t minimumIntervalUs;
+	int      maxFps;
+	VkResult result;
+
+	if (!vk.nvLowLatency2 || !vkSetLatencySleepModeNV || vk.swapchain == VK_NULL_HANDLE)
+	{
+		return;
+	}
+
+	// r_vkAntiLag 1: the engine paces the frames, sleep only coordinates them;
+	// 2: com_maxfps is offloaded to the driver through minimumIntervalUs.
+	wantEnabled       = (r_vkAntiLag != NULL && r_vkAntiLag->integer >= 1) ? qtrue : qfalse;
+	minimumIntervalUs = 0;
+	if (wantEnabled && r_vkAntiLag->integer == 2)
+	{
+		// engine-owned cvar: look it up by name at point of use. Cvar_Get() here
+		// would OR flags into the existing cvar (CVAR_ROM would make com_maxfps
+		// read-only); a live read keeps hot com_maxfps edits working too.
+		maxFps = ri.Cvar_VariableIntegerValue("com_maxfps");
+		minimumIntervalUs = (maxFps > 0) ? (1000000U / (uint32_t)maxFps) : 0;
+	}
+
+	if (!force && wantEnabled == vk.nvLastLowLatencyMode && minimumIntervalUs == vk.nvLastMinimumIntervalUs)
+	{
+		return; // the swapchain already runs this configuration
+	}
+
+	if (wantEnabled)
+	{
+		VkLatencySleepModeInfoNV modeInfo;
+
+		Com_Memset(&modeInfo, 0, sizeof(modeInfo));
+		modeInfo.sType             = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV;
+		modeInfo.lowLatencyMode    = VK_TRUE;
+		modeInfo.lowLatencyBoost   = VK_TRUE;
+		modeInfo.minimumIntervalUs = minimumIntervalUs;
+
+		result = vkSetLatencySleepModeNV(vk.device, vk.swapchain, &modeInfo);
+	}
+	else
+	{
+		// spec: a NULL pSleepModeInfo turns low latency and boost off on the
+		// swapchain and zeroes the enforced present interval.
+		result = vkSetLatencySleepModeNV(vk.device, vk.swapchain, NULL);
+	}
+
+	if (!VK_CheckResult(result, "vkSetLatencySleepModeNV"))
+	{
+		return; // keep the caches at the last applied state; a later change retries
+	}
+
+	vk.nvLastLowLatencyMode    = wantEnabled;
+	vk.nvLastMinimumIntervalUs = minimumIntervalUs;
+}
+
+/**
  * @brief Creates the swapchain for the surface's current size and its image
  * views. oldSwapchain (or VK_NULL_HANDLE) is passed to the driver for the
  * handover; it is retired by the call even if the creation fails, and the
@@ -1958,15 +2433,16 @@ static qboolean VK_PresentWantsClock(void)
  */
 static VkResult VK_CreateSwapchainAndViews(int width, int height, VkSwapchainKHR oldSwapchain)
 {
-	VkSurfaceCapabilitiesKHR caps;
-	VkSurfaceFormatKHR       formats[32];
-	uint32_t                 formatCount = 32;
-	VkPresentModeKHR         presentMode = VK_PRESENT_MODE_FIFO_KHR;    // vsynced, always supported
-	VkExtent2D               extent;
-	VkSwapchainCreateInfoKHR createInfo;
-	uint32_t                 i;
-	uint32_t                 queueFamilyIndices[2];
-	VkResult                 result;
+	VkSurfaceCapabilitiesKHR        caps;
+	VkSurfaceFormatKHR              formats[32];
+	uint32_t                        formatCount = 32;
+	VkPresentModeKHR                presentMode = VK_PRESENT_MODE_FIFO_KHR; // vsynced, always supported
+	VkExtent2D                      extent;
+	VkSwapchainCreateInfoKHR        createInfo;
+	VkSwapchainLatencyCreateInfoNV  latencyCreateInfo;
+	uint32_t                        i;
+	uint32_t                        queueFamilyIndices[2];
+	VkResult                        result;
 #ifdef VK_EXT_full_screen_exclusive
 	VkSurfaceFullScreenExclusiveInfoEXT fullscreenExclusive;
 #endif
@@ -2097,6 +2573,19 @@ static VkResult VK_CreateSwapchainAndViews(int width, int height, VkSwapchainKHR
 	createInfo.clipped        = VK_TRUE;
 	createInfo.oldSwapchain   = oldSwapchain;
 
+	// VK_NV_low_latency2 (spec 40.12.2): flags the swapchain as able to use low
+	// latency mode. Set whenever the Reflex backend is active, even while
+	// r_vkAntiLag is 0, so the mode can be enabled later without recreating the
+	// swapchain; the struct's only VUID constrains its sType.
+	if (vk.nvLowLatency2)
+	{
+		Com_Memset(&latencyCreateInfo, 0, sizeof(latencyCreateInfo));
+		latencyCreateInfo.sType             = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV;
+		latencyCreateInfo.pNext             = createInfo.pNext;
+		latencyCreateInfo.latencyModeEnable = VK_TRUE;
+		createInfo.pNext                    = &latencyCreateInfo;
+	}
+
 #ifdef VK_EXT_full_screen_exclusive
 	// no exclusive fullscreen: an alt-tab is then an ordinary focus change,
 	// without the driver handing the display back and forth
@@ -2138,6 +2627,18 @@ static VkResult VK_CreateSwapchainAndViews(int width, int height, VkSwapchainKHR
 			}
 		}
 	}
+
+	// Sleep mode is per-swapchain state: the swapchain above starts with low
+	// latency off, so re-arm the Reflex configuration here instead of leaving it
+	// dormant until the next cvar change. Telemetry is reset alongside because
+	// pre- and post-rebuild latencies must not mix; presentIdCounter and
+	// nvLatencySleepValue deliberately stay untouched: presentIDs are unique per
+	// process and must survive swapchain recreation.
+	VK_NvApplySleepMode(qtrue);
+	vk.telemetry.emaMs         = 0.0;
+	vk.telemetry.frameCount    = 0;
+	vk.telemetry.droppedFrames = 0;
+	vk.telemetry.lastPrintUs   = VK_AntiLagClockUs();
 
 	// with no image views yet, VK_DestroySwapchain() only has the swapchain to
 	// destroy if this fails
@@ -6249,6 +6750,17 @@ qboolean VK_Init(int width, int height)
 	// before the first pipeline (the gamma pass's, in VK_ResizeSwapchain)
 	VK_CreatePipelineCache();
 
+	// NOTE: do not register or cache com_maxfps here. It is engine-owned
+	// (CVAR_ARCHIVE, registered in Com_Init) and Cvar_Get() ORs the given flags
+	// into an existing cvar, so passing CVAR_ROM would make it read-only in the
+	// console. The anti-lag mode 2 offload looks it up with
+	// ri.Cvar_VariableIntegerValue("com_maxfps") at the point of use instead.
+
+	// Reset telemetry state for this session so the first print doesn't fire
+	// immediately after init.
+	vk.telemetry.lastPrintUs = VK_AntiLagClockUs();
+	vk.telemetry.enabled     = (r_vkAntiLagStats && r_vkAntiLagStats->integer > 0) ? qtrue : qfalse;
+
 	if (!VK_ResizeSwapchain(width, height))
 	{
 		return qfalse;
@@ -6753,6 +7265,22 @@ void VK_Shutdown(void)
 	}
 	if (vk.device != VK_NULL_HANDLE)
 	{
+		// Anti-Lag/Reflex teardown: the vkDeviceWaitIdle calls above already
+		// completed every submitted batch referencing the timeline semaphore
+		// (VUID-vkDestroySemaphore-semaphore-05149), and it was created with a
+		// NULL allocator, so pAllocator must stay NULL as well
+		// (VUID-vkDestroySemaphore-semaphore-01139). Destroy it before the device
+		// goes away, then reset the cached driver-state flags; presentIdCounter
+		// and nvLatencySleepValue are cleared by the Com_Memset below.
+		if (vk.nvLatencySemaphore != VK_NULL_HANDLE)
+		{
+			vkDestroySemaphore(vk.device, vk.nvLatencySemaphore, NULL);
+			vk.nvLatencySemaphore = VK_NULL_HANDLE;
+		}
+		vk.amdAntiLagActiveState = qfalse;
+		vk.nvFramePaced          = qfalse;
+		vk.telemetry.enabled     = qfalse;
+
 		vkDestroyDevice(vk.device, NULL);
 	}
 	if (vk.surface != VK_NULL_HANDLE)
@@ -6995,6 +7523,317 @@ static void VK_InitSceneColorImage(VkImage image, VkImageLayout finalLayout, VkA
 	barrier.dstAccessMask = dstAccess;
 	vkCmdPipelineBarrier(vk.commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage,
 	                     0, 0, NULL, 0, NULL, 1, &barrier);
+}
+
+// the host wait after vkLatencySleepNV is capped: a healthy driver signals the
+// timeline semaphore long before this, the bound only stops a stalled pacing
+// semaphore from freezing the frame loop (the game keeps running unpaced).
+#define VK_ANTILAG_SLEEP_WAIT_NS 1000000000ull
+// r_vkAntiLagStats print cadence (~500 ms per spec) and the cap on one
+// vkGetLatencyTimingsNV query: pending reports are bounded by in-flight
+// presents and the read happens every presenting frame, so no backlog grows
+// into the buffer.
+#define VK_ANTILAG_STATS_INTERVAL_US 500000
+#define VK_ANTILAG_TIMINGS_MAX       8
+
+/**
+ * @brief Stamps one NVIDIA Reflex latency marker with this frame's monotonic
+ * presentID (vk.presentIdCounter, shared with the submit/present attribution).
+ * No-op unless the frame is NV-paced and device/swapchain are still alive.
+ */
+static void VK_NvSetMarker(VkLatencyMarkerNV marker)
+{
+	VkSetLatencyMarkerInfoNV markerInfo;
+
+	if (!vk.nvFramePaced || vk.restartPending || vk.swapchain == VK_NULL_HANDLE || vkSetLatencyMarkerNV == NULL)
+	{
+		return;
+	}
+
+	Com_Memset(&markerInfo, 0, sizeof(markerInfo));
+	markerInfo.sType     = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV;
+	markerInfo.presentID = vk.presentIdCounter;
+	markerInfo.marker    = marker;
+
+	vkSetLatencyMarkerNV(vk.device, vk.swapchain, &markerInfo);
+}
+
+/**
+ * @brief com_maxfps handed to the AMD driver FPS limiter (r_vkAntiLag mode 2).
+ * Mode 1 keeps pacing in the engine, so the limit stays 0 (spec: 0 disables it).
+ */
+static uint32_t VK_AmdMaxFPS(void)
+{
+	int maxFps;
+
+	if (r_vkAntiLag != NULL && r_vkAntiLag->integer == 2)
+	{
+		maxFps = ri.Cvar_VariableIntegerValue("com_maxfps");
+		if (maxFps > 0)
+		{
+			return (uint32_t)maxFps;
+		}
+	}
+
+	return 0;
+}
+
+/**
+ * @brief VK_ANTI_LAG_STAGE_PRESENT_AMD update, run just before vkQueuePresentKHR:
+ * spec 40.12.1 asks for the command to be executed again there with presentation
+ * info set to matching values; frameIndex is the one VK_AntiLagInput() stamped
+ * at the INPUT stage.
+ */
+static void VK_AmdPresentStage(void)
+{
+	VkAntiLagDataAMD             data;
+	VkAntiLagPresentationInfoAMD presInfo;
+
+	// amdAntiLagActiveState mirrors r_vkAntiLag through VK_AntiLagInput(); the
+	// input timestamp proves an INPUT stage was actually sent for this session.
+	if (!vk.amdAntiLagSupported || vkAntiLagUpdateAMD == NULL || !vk.amdAntiLagActiveState || vk.antiLagInputTimestampUs == 0)
+	{
+		return;
+	}
+
+	Com_Memset(&presInfo, 0, sizeof(presInfo));
+	presInfo.sType      = VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD;
+	presInfo.stage      = VK_ANTI_LAG_STAGE_PRESENT_AMD;
+	presInfo.frameIndex = vk.presentIdCounter;
+
+	Com_Memset(&data, 0, sizeof(data));
+	data.sType             = VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD;
+	data.mode              = VK_ANTI_LAG_MODE_ON_AMD;
+	data.maxFPS            = VK_AmdMaxFPS();
+	data.pPresentationInfo = &presInfo;
+
+	vkAntiLagUpdateAMD(vk.device, &data);
+}
+
+/**
+ * @brief r_vkAntiLagStats telemetry: folds the newest input-to-present latency
+ * sample into an EMA (alpha = 0.1) and prints it roughly every 500 ms. NVIDIA
+ * samples come from the driver's VkLatencyTimingsFrameReportNV timestamps; AMD
+ * has no timing readback, so its sample spans the engine clock from the INPUT
+ * stage stamp to just after vkQueuePresentKHR returned.
+ */
+static void VK_AntiLagUpdateTelemetry(void)
+{
+	VkGetLatencyMarkerInfoNV      markerInfo;
+	VkLatencyTimingsFrameReportNV timings[VK_ANTILAG_TIMINGS_MAX];
+	int64_t                       nowUs;
+	uint32_t                      reported;
+	double                        sampleMs;
+	qboolean                      haveSample;
+
+	vk.telemetry.enabled = (r_vkAntiLagStats != NULL && r_vkAntiLagStats->integer > 0) ? qtrue : qfalse;
+	if (!vk.telemetry.enabled || vk.swapchain == VK_NULL_HANDLE)
+	{
+		return;
+	}
+
+	nowUs      = VK_AntiLagClockUs();
+	haveSample = qfalse;
+	sampleMs   = 0.0;
+
+	if (vk.nvLowLatency2 && vk.nvFramePaced && vkGetLatencyTimingsNV != NULL)
+	{
+		// revision-2 query rules: the application sizes the array, the driver
+		// overwrites timingCount with how many entries it wrote (oldest first).
+		Com_Memset(&markerInfo, 0, sizeof(markerInfo));
+		markerInfo.sType       = VK_STRUCTURE_TYPE_GET_LATENCY_MARKER_INFO_NV;
+		markerInfo.timingCount = VK_ANTILAG_TIMINGS_MAX;
+		markerInfo.pTimings    = timings;
+
+		vkGetLatencyTimingsNV(vk.device, vk.swapchain, &markerInfo);
+		reported = markerInfo.timingCount;
+
+		if (reported > 0 && timings[reported - 1].inputSampleTimeUs != 0 &&
+		    timings[reported - 1].presentEndTimeUs != 0 &&
+		    timings[reported - 1].presentEndTimeUs >= timings[reported - 1].inputSampleTimeUs)
+		{
+			sampleMs   = (double)(timings[reported - 1].presentEndTimeUs - timings[reported - 1].inputSampleTimeUs) / 1000.0;
+			haveSample = qtrue;
+		}
+		else
+		{
+			vk.telemetry.droppedFrames++; // no report yet, or markers missing on it
+		}
+	}
+	else if (vk.amdAntiLagActiveState && vk.antiLagInputTimestampUs != 0)
+	{
+		sampleMs   = (double)(nowUs - vk.antiLagInputTimestampUs) / 1000.0;
+		haveSample = qtrue;
+	}
+	else
+	{
+		return; // nothing attributable this frame
+	}
+
+	if (haveSample)
+	{
+		vk.telemetry.frameCount++;
+		if (vk.telemetry.emaMs <= 0.0)
+		{
+			vk.telemetry.emaMs = sampleMs; // first sample seeds the average
+		}
+		else
+		{
+			vk.telemetry.emaMs += 0.1 * (sampleMs - vk.telemetry.emaMs); // EMA, alpha = 0.1
+		}
+	}
+
+	if (nowUs - vk.telemetry.lastPrintUs >= VK_ANTILAG_STATS_INTERVAL_US)
+	{
+		if (vk.telemetry.frameCount > 0)
+		{
+			Ren_Print("Vulkan: anti-lag input-to-present %.2f ms EMA (%u frames, %u without report)\n",
+			          vk.telemetry.emaMs, vk.telemetry.frameCount, vk.telemetry.droppedFrames);
+		}
+
+		vk.telemetry.frameCount    = 0;
+		vk.telemetry.droppedFrames = 0;
+		vk.telemetry.lastPrintUs   = nowUs;
+	}
+}
+
+/**
+ * @brief Per-frame anti-lag entry point: advances the process-wide monotonic
+ * frame ID shared by every NV marker / submit attribution / present ID and the
+ * AMD frameIndex, then drives the active backend. The engine calls this right
+ * before sampling input (RE_AntiLagInput); safe with no backend or r_vkAntiLag 0.
+ */
+void VK_AntiLagInput(void)
+{
+	qboolean wantEnabled;
+	qboolean wasActive;
+
+	if (!vk.initialized || vk.restartPending || vk.swapchain == VK_NULL_HANDLE)
+	{
+		return;
+	}
+
+	wantEnabled = (r_vkAntiLag != NULL && r_vkAntiLag->integer >= 1);
+	wasActive   = (vk.nvLastLowLatencyMode || vk.amdAntiLagActiveState) ? qtrue : qfalse;
+
+	// one ID per engine frame: NV markers, VkLatencySubmissionPresentIdNV /
+	// VkPresentIdKHR attribution and the AMD frameIndex of both stages use it.
+	++vk.presentIdCounter;
+
+	if (vk.nvLowLatency2)
+	{
+		// cached comparison inside: only talks to the driver when a cvar changed
+		VK_NvApplySleepMode(qfalse);
+
+		if (wantEnabled)
+		{
+			if (vkLatencySleepNV != NULL && vk.nvLatencySemaphore != VK_NULL_HANDLE)
+			{
+				VkLatencySleepInfoNV sleepInfo;
+				VkSemaphoreWaitInfo  waitInfo;
+				uint64_t             sleepValue;
+
+				++vk.nvLatencySleepValue; // timeline values are monotonic per process
+				sleepValue = vk.nvLatencySleepValue;
+
+				Com_Memset(&sleepInfo, 0, sizeof(sleepInfo));
+				sleepInfo.sType           = VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV;
+				sleepInfo.signalSemaphore = vk.nvLatencySemaphore;
+				sleepInfo.value           = sleepValue;
+
+				// pacing is best-effort: a driver that declines just skips the
+				// coordination for this frame, so failures are not printed.
+				if (vkLatencySleepNV(vk.device, vk.swapchain, &sleepInfo) == VK_SUCCESS)
+				{
+					// the driver signals the semaphore when paced CPU work may resume;
+					// block here instead of running ahead of the presentation engine.
+					Com_Memset(&waitInfo, 0, sizeof(waitInfo));
+					waitInfo.sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+					waitInfo.semaphoreCount = 1;
+					waitInfo.pSemaphores    = &vk.nvLatencySemaphore;
+					waitInfo.pValues        = &sleepValue;
+
+					if (vkWaitSemaphores != NULL)
+					{
+						(void)vkWaitSemaphores(vk.device, &waitInfo, VK_ANTILAG_SLEEP_WAIT_NS);
+					}
+				}
+			}
+
+			if (vkSetLatencyMarkerNV != NULL)
+			{
+				VK_NvSetMarker(VK_LATENCY_MARKER_SIMULATION_START_NV);
+				VK_NvSetMarker(VK_LATENCY_MARKER_INPUT_SAMPLE_NV);
+				vk.nvFramePaced = qtrue; // VK_EndFrame attributes submit/present to this ID
+			}
+		}
+		else
+		{
+			vk.nvFramePaced = qfalse;
+		}
+	}
+
+	if (vk.amdAntiLagSupported && vkAntiLagUpdateAMD != NULL)
+	{
+		VkAntiLagDataAMD             data;
+		VkAntiLagPresentationInfoAMD inputInfo;
+
+		if (wantEnabled)
+		{
+			Com_Memset(&inputInfo, 0, sizeof(inputInfo));
+			inputInfo.sType      = VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD;
+			inputInfo.stage      = VK_ANTI_LAG_STAGE_INPUT_AMD;
+			inputInfo.frameIndex = vk.presentIdCounter; // the PRESENT stage reuses it
+
+			Com_Memset(&data, 0, sizeof(data));
+			data.sType             = VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD;
+			data.mode              = VK_ANTI_LAG_MODE_ON_AMD;
+			data.maxFPS            = VK_AmdMaxFPS();
+			data.pPresentationInfo = &inputInfo;
+
+			vkAntiLagUpdateAMD(vk.device, &data);
+			vk.amdAntiLagActiveState   = qtrue;
+			vk.antiLagInputTimestampUs = VK_AntiLagClockUs(); // r_vkAntiLagStats input-side clock
+		}
+		else if (vk.amdAntiLagActiveState)
+		{
+			// falling edge: one explicit OFF without presentation info, so the driver
+			// stops pacing on a stale frameIndex (spec 40.12.1 / lessons B).
+			Com_Memset(&data, 0, sizeof(data));
+			data.sType             = VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD;
+			data.mode              = VK_ANTI_LAG_MODE_OFF_AMD;
+			data.maxFPS            = 0;
+			data.pPresentationInfo = NULL;
+
+			vkAntiLagUpdateAMD(vk.device, &data);
+			vk.amdAntiLagActiveState = qfalse;
+		}
+	}
+
+	// dropping r_vkAntiLag in hot must not leave stale averages behind (the backend
+	// cvar itself is latched and only changes across a vid_restart).
+	if (wasActive && !(wantEnabled && (vk.nvLowLatency2 || vk.amdAntiLagSupported)))
+	{
+		vk.telemetry.emaMs         = 0.0;
+		vk.telemetry.frameCount    = 0;
+		vk.telemetry.droppedFrames = 0;
+		vk.telemetry.lastPrintUs   = VK_AntiLagClockUs();
+	}
+}
+
+/**
+ * @brief qtrue while r_vkAntiLag == 2 (com_maxfps offloaded to the driver) and a
+ * low-latency backend is usable, so the engine can skip its own frame pacing.
+ */
+qboolean VK_AntiLagIsPacingFPS(void)
+{
+	if (r_vkAntiLag == NULL || r_vkAntiLag->integer != 2 || !vk.initialized)
+	{
+		return qfalse;
+	}
+
+	// the driver-side FPS limit only exists with a usable low-latency backend
+	return (vk.nvLowLatency2 || vk.amdAntiLagSupported) ? qtrue : qfalse;
 }
 
 void VK_BeginFrame(void)
@@ -7492,6 +8331,9 @@ void VK_EndFrame(void)
 	VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 	qboolean             captureThisFrame;
 	qboolean             present, splitPresent;
+	VkLatencySubmissionPresentIdNV submissionPresentId;
+	VkPresentIdKHR       presentIdInfo;
+	qboolean             nvSubmitAttribution;
 
 	if (!vk.initialized || !vk.inFrame) // not started after a lost device
 	{
@@ -7682,6 +8524,19 @@ void VK_EndFrame(void)
 	}
 	vk.inFrame = qfalse;
 
+	// NV explicit submission attribution (spec 40.12.2): drivers only honor
+	// VkLatencySubmissionPresentIdNV when they advertise VK_NV_low_latency2
+	// revision >= 3, so gate on the specVersion captured at device creation.
+	nvSubmitAttribution = (vk.nvFramePaced && vk.nvLowLatency2SpecVersion >= 3) ? qtrue : qfalse;
+	if (nvSubmitAttribution)
+	{
+		Com_Memset(&submissionPresentId, 0, sizeof(submissionPresentId));
+		submissionPresentId.sType     = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV;
+		submissionPresentId.presentID = vk.presentIdCounter;
+	}
+
+	VK_NvSetMarker(VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
+
 	Com_Memset(&submitInfo, 0, sizeof(submitInfo));
 	submitInfo.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	submitInfo.commandBufferCount = (commandBuffers[0] == vk.commandBuffer) ? 1 : 2;
@@ -7702,6 +8557,7 @@ void VK_EndFrame(void)
 		// present submit covers both
 		submitInfo.signalSemaphoreCount = 1;
 		submitInfo.pSignalSemaphores    = &vk.sceneDoneSemaphores[vk.frameIndex];
+		submitInfo.pNext                = nvSubmitAttribution ? &submissionPresentId : NULL;
 		VK_CheckDeviceLost(vkQueueSubmit(vk.graphicsQueue, 1, &submitInfo, VK_NULL_HANDLE), "vkQueueSubmit(scene)");
 
 		waitSemaphores[0] = vk.sceneDoneSemaphores[vk.frameIndex];
@@ -7718,6 +8574,7 @@ void VK_EndFrame(void)
 		submitInfo.pCommandBuffers      = &presentCB;
 		submitInfo.signalSemaphoreCount = 1;
 		submitInfo.pSignalSemaphores    = &vk.renderFinishedSemaphore;
+		submitInfo.pNext                = nvSubmitAttribution ? &submissionPresentId : NULL;
 
 		vkResetFences(vk.device, 1, &vk.inFlightFence);
 		result = vkQueueSubmit(vk.graphicsQueue, 1, &submitInfo, vk.inFlightFence);
@@ -7733,12 +8590,15 @@ void VK_EndFrame(void)
 		submitInfo.pWaitDstStageMask    = &waitStage;
 		submitInfo.signalSemaphoreCount = present ? 1 : 0;
 		submitInfo.pSignalSemaphores    = &vk.renderFinishedSemaphore;
+		submitInfo.pNext                = nvSubmitAttribution ? &submissionPresentId : NULL;
 
 		vkResetFences(vk.device, 1, &vk.inFlightFence);
 		result = vkQueueSubmit(vk.graphicsQueue, 1, &submitInfo, vk.inFlightFence);
 		VK_CheckDeviceLost(result, "vkQueueSubmit(frame)");
 		vk.fenceSubmitted[vk.frameIndex] = (result == VK_SUCCESS) ? qtrue : qfalse;
 	}
+
+	VK_NvSetMarker(VK_LATENCY_MARKER_RENDERSUBMIT_END_NV);
 
 	// a submit above may have lost the device
 	if (present && !vk.restartPending)
@@ -7770,9 +8630,37 @@ void VK_EndFrame(void)
 			presentInfo.pNext           = &presentTimes;
 		}
 
+		// VK_ANTI_LAG_STAGE_PRESENT_AMD: spec 40.12.1 asks for the update again before
+		// vkQueuePresentKHR, pairing it with the frameIndex stamped at the input stage.
+		VK_AmdPresentStage();
+
+		// VkPresentIdKHR (VK_KHR_present_id, a dependency of VK_NV_low_latency2 enabled
+		// at device creation): same monotonic counter as the markers and the submission
+		// attribution above (VUID-VkPresentIdKHR-presentIds-04999: each non-zero entry
+		// must be greater than all previously submitted present ids for the swapchain).
+		if (vk.nvFramePaced)
+		{
+			Com_Memset(&presentIdInfo, 0, sizeof(presentIdInfo));
+			presentIdInfo.sType          = VK_STRUCTURE_TYPE_PRESENT_ID_KHR;
+			presentIdInfo.swapchainCount = 1;
+			presentIdInfo.pPresentIds    = &vk.presentIdCounter;
+
+			if (vk.pacing.lock)
+			{
+				presentTimes.pNext = &presentIdInfo; // behind the GOOGLE present times
+			}
+			else
+			{
+				presentInfo.pNext = &presentIdInfo;
+			}
+		}
+
+		VK_NvSetMarker(VK_LATENCY_MARKER_PRESENT_START_NV);
 		result = vkQueuePresentKHR(vk.presentQueue, &presentInfo);
 		VK_CheckDeviceLost(result, "vkQueuePresentKHR");
 		VK_CheckSurfaceLost(result, "vkQueuePresentKHR");
+		// spec 40.12.2: PRESENT_END marks the point where vkQueuePresentKHR returned
+		VK_NvSetMarker(VK_LATENCY_MARKER_PRESENT_END_NV);
 		if (result == VK_ERROR_OUT_OF_DATE_KHR)
 		{
 			VK_MarkSwapchainStale("present: out of date");
@@ -7785,7 +8673,14 @@ void VK_EndFrame(void)
 		{
 			VK_PresentLockUpdate();
 		}
+
+		// r_vkAntiLagStats: fold this frame's input-to-present latency into the EMA
+		VK_AntiLagUpdateTelemetry();
 	}
+
+	// attribution consumed by this frame's submit/present calls; a later frame
+	// without a fresh VK_AntiLagInput() must not repeat present IDs
+	vk.nvFramePaced = qfalse;
 
 	if (captureThisFrame && !vk.restartPending)
 	{

@@ -86,6 +86,20 @@ void VK_BeginFrame(void);
 void VK_EndFrame(void);
 
 /**
+ * @brief Per-frame anti-lag entry point: advances the monotonic frame ID shared
+ * by all latency markers/attribution structs, then drives the active backend
+ * (Reflex sleep + SIMULATION_START/INPUT_SAMPLE markers, AMD INPUT stage). The
+ * engine calls it right before sampling input; safe when no backend is active.
+ */
+void VK_AntiLagInput(void);
+
+/**
+ * @brief qtrue while r_vkAntiLag == 2 (com_maxfps offloaded to the driver) and a
+ * low-latency backend is usable, so the engine can skip its own frame pacing.
+ */
+qboolean VK_AntiLagIsPacingFPS(void);
+
+/**
  * @brief qtrue after a lost device or window surface until the queued
  * vid_restart recreates the renderer; nothing is recorded meanwhile.
  */

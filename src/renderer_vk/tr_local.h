@@ -2367,6 +2367,8 @@ void RE_2DPolyies(polyVert_t *verts, int numverts, qhandle_t hShader);
 void RE_SetGlobalFog(qboolean restore, int duration, float r, float g, float b, float depthForOpaque);
 void RE_BeginFrame(void);
 void RE_EndFrame(int *frontEndMsec, int *backEndMsec);
+void RE_AntiLagInput(void);
+qboolean RE_AntiLagActive(void);
 void RE_SaveJPG(char *filename, int quality, int image_width, int image_height, unsigned char *image_buffer, int padding);
 size_t RE_SaveJPGToBuffer(byte *buffer, size_t bufSize, int quality, int image_width, int image_height, byte *image_buffer, int padding);
 #ifdef FEATURE_PNG
